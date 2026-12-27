@@ -69,11 +69,22 @@
     }
     .btn-confirm:hover { background: #967d4d; }
     
-    .login-promo {
-        background: #e3f2fd; padding: 10px 15px; border-radius: 8px; margin-bottom: 20px;
-        font-size: 0.85rem; color: #1565c0; display: flex; justify-content: space-between; align-items: center;
+    .voucher-row { display: flex; gap: 10px; }
+    .voucher-row .form-input { flex: 1; text-transform: uppercase; font-weight: 700; letter-spacing: 1px; }
+    .btn-voucher {
+        background: var(--navy); color: white; border: none; padding: 0 18px;
+        border-radius: 8px; font-weight: 700; font-size: 0.9rem; cursor: pointer; transition: 0.2s;
+        white-space: nowrap;
     }
-    .login-promo a { font-weight: bold; color: #0d47a1; text-decoration: underline; }
+    .btn-voucher:hover { background: #232e4d; }
+    .btn-voucher:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn-voucher-remove {
+        background: #ffebee; color: #c62828; border: 1px solid #ef9a9a;
+        padding: 0 14px; border-radius: 8px; font-weight: 700; font-size: 0.85rem; cursor: pointer;
+    }
+    .voucher-msg { margin-top: 8px; font-size: 0.82rem; font-weight: 600; display: none; }
+    .voucher-msg.success { color: #2e7d32; display: block; }
+    .voucher-msg.error { color: #c62828; display: block; }
 </style>
 @endsection
 
@@ -102,13 +113,6 @@
         </div>
     @endif
 
-    @guest
-    <div class="login-promo">
-        <span><i class="fas fa-gift"></i> Punya voucher promo?</span>
-        <a href="{{ route('login') }}">Login</a>
-    </div>
-    @endguest
-
     <form action="{{ route('checkout.store') }}" method="POST" id="checkoutForm">
         @csrf
         
@@ -121,6 +125,7 @@
         <input type="hidden" id="rawSubtotal" value="{{ $grandTotal }}">
         <input type="hidden" id="packagingFeeVal" value="{{ $totalPackagingFee }}">
         <input type="hidden" name="grand_total" id="inputGrandTotal" value=""> 
+        <input type="hidden" name="voucher_code" id="appliedVoucherCode" value="{{ old('voucher_code', '') }}">
         <input type="hidden" name="payment_method" value="midtrans">
 
         {{-- 1. DATA PEMESAN --}}
@@ -202,7 +207,19 @@
             </label>
         </div>
 
-        {{-- 4. TOTAL & TOMBOL --}}
+        {{-- 4. VOUCHER / KODE PROMO (BISA TANPA LOGIN) --}}
+        <div class="co-card">
+            <span class="co-title"><i class="fas fa-ticket-alt" style="color: var(--primary); margin-right: 6px;"></i> Kode Promo / Voucher</span>
+            <div class="voucher-row">
+                <input type="text" id="voucherInput" class="form-input" value="{{ old('voucher_code', '') }}" placeholder="Masukkan kode voucher (opsional)">
+                <button type="button" class="btn-voucher" id="btnApplyVoucher" onclick="applyVoucher()">Pakai</button>
+                <button type="button" class="btn-voucher-remove" id="btnRemoveVoucher" onclick="removeVoucher()" style="display:none;">Hapus</button>
+            </div>
+            <div id="voucherMsg" class="voucher-msg"></div>
+            <small style="color: #888; font-size: 0.75rem; display:block; margin-top:6px;">Bisa langsung dipakai tanpa perlu login.</small>
+        </div>
+
+        {{-- 5. TOTAL & TOMBOL --}}
         <div class="co-card" style="border: 1px solid var(--primary); background: #fffdf5;">
             <div class="summary-row">
                 <span>Subtotal</span>
@@ -212,6 +229,11 @@
             <div class="summary-row" id="packagingRow" style="color: #d32f2f; display: none;">
                 <span>Biaya Kemasan (Take Away)</span>
                 <strong>+ <span id="displayPackaging">Rp 0</span></strong>
+            </div>
+
+            <div class="summary-row" id="discountRow" style="color: #2e7d32; display: none;">
+                <span>Diskon Voucher <span id="displayVoucherLabel"></span></span>
+                <strong>- <span id="displayDiscount">Rp 0</span></strong>
             </div>
 
             <div class="summary-row">
@@ -240,40 +262,147 @@
         minimumFractionDigits: 0
     });
 
-    function setDining(type) {
-        const dineInBox = document.getElementById('dineInFields');
-        const areaInput = document.getElementById('areaInput');
-        const tableInput = document.getElementById('tableInput');
-        const packagingRow = document.getElementById('packagingRow');
+    let currentDiscount = 0;
+    let currentDiningType = 'dine_in';
 
+    function recalculateTotals() {
+        const packagingRow = document.getElementById('packagingRow');
+        const discountRow = document.getElementById('discountRow');
         let rawSubtotal = parseFloat(document.getElementById('rawSubtotal').value);
         let packagingFee = parseFloat(document.getElementById('packagingFeeVal').value);
-        
         let currentSubtotal = rawSubtotal;
-        
-        if (type === 'dine_in') {
-            dineInBox.style.display = 'block';
-            areaInput.setAttribute('required', 'required');
-            tableInput.setAttribute('required', 'required');
-            packagingRow.style.display = 'none';
+
+        if (currentDiningType === 'take_away' && packagingFee > 0) {
+            packagingRow.style.display = 'flex';
+            document.getElementById('displayPackaging').innerText = formatter.format(packagingFee);
+            currentSubtotal = rawSubtotal + packagingFee;
         } else {
-            dineInBox.style.display = 'none';
-            areaInput.removeAttribute('required');
-            tableInput.removeAttribute('required');
-            
-            if(packagingFee > 0) {
-                packagingRow.style.display = 'flex';
-                document.getElementById('displayPackaging').innerText = formatter.format(packagingFee);
-                currentSubtotal = rawSubtotal + packagingFee;
-            }
+            packagingRow.style.display = 'none';
         }
 
-        let appFee = Math.ceil(currentSubtotal * 0.007);
-        let finalTotal = Math.ceil(currentSubtotal + appFee);
+        let appliedDiscount = Math.min(currentDiscount, currentSubtotal);
+        if (appliedDiscount > 0) {
+            discountRow.style.display = 'flex';
+            document.getElementById('displayDiscount').innerText = formatter.format(appliedDiscount);
+        } else {
+            discountRow.style.display = 'none';
+        }
+
+        let discountedSubtotal = Math.max(0, currentSubtotal - appliedDiscount);
+        let appFee = Math.ceil(discountedSubtotal * 0.007);
+        let finalTotal = Math.ceil(discountedSubtotal + appFee);
 
         document.getElementById('displayAppFee').innerText = formatter.format(appFee);
         document.getElementById('displayTotal').innerText = formatter.format(finalTotal);
         document.getElementById('inputGrandTotal').value = finalTotal;
+    }
+
+    function setDining(type) {
+        currentDiningType = type;
+        const dineInBox = document.getElementById('dineInFields');
+        const areaInput = document.getElementById('areaInput');
+        const tableInput = document.getElementById('tableInput');
+
+        if (type === 'dine_in') {
+            dineInBox.style.display = 'block';
+            areaInput.setAttribute('required', 'required');
+            tableInput.setAttribute('required', 'required');
+        } else {
+            dineInBox.style.display = 'none';
+            areaInput.removeAttribute('required');
+            tableInput.removeAttribute('required');
+        }
+
+        recalculateTotals();
+
+        // Jika sudah ada voucher terpasang, validasi ulang terhadap subtotal terbaru
+        const appliedCode = document.getElementById('appliedVoucherCode').value;
+        if (appliedCode) {
+            applyVoucher(true);
+        }
+    }
+
+    function setVoucherMessage(text, isSuccess) {
+        const msgEl = document.getElementById('voucherMsg');
+        msgEl.className = 'voucher-msg ' + (isSuccess ? 'success' : 'error');
+        msgEl.innerText = text;
+    }
+
+    function applyVoucher(isSilent = false) {
+        const input = document.getElementById('voucherInput');
+        const code = input.value.trim().toUpperCase();
+        const btn = document.getElementById('btnApplyVoucher');
+        const btnRemove = document.getElementById('btnRemoveVoucher');
+        const appliedCodeInput = document.getElementById('appliedVoucherCode');
+
+        if (!code) {
+            setVoucherMessage('Masukkan kode voucher terlebih dahulu.', false);
+            return;
+        }
+
+        btn.disabled = true;
+        btn.innerText = 'Cek...';
+
+        fetch("{{ route('checkout.applyVoucher') }}", {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                'X-CSRF-TOKEN': '{{ csrf_token() }}'
+            },
+            body: JSON.stringify({
+                voucher_code: code,
+                dining_option: currentDiningType
+            })
+        })
+        .then(async (res) => {
+            const data = await res.json();
+            return { ok: res.ok, data };
+        })
+        .then(({ ok, data }) => {
+            if (ok && data.valid) {
+                currentDiscount = parseFloat(data.discount) || 0;
+                appliedCodeInput.value = data.code;
+                input.value = data.code;
+                input.readOnly = true;
+                document.getElementById('displayVoucherLabel').innerText = '(' + data.code + ')';
+                btn.style.display = 'none';
+                btnRemove.style.display = 'inline-block';
+                setVoucherMessage(data.message + ' Hemat ' + formatter.format(currentDiscount), true);
+            } else {
+                currentDiscount = 0;
+                appliedCodeInput.value = '';
+                input.readOnly = false;
+                btn.style.display = 'inline-block';
+                btnRemove.style.display = 'none';
+                if (!isSilent || data.message) {
+                    setVoucherMessage(data.message || 'Voucher tidak valid.', false);
+                }
+            }
+            recalculateTotals();
+        })
+        .catch(() => {
+            setVoucherMessage('Gagal memeriksa voucher. Coba lagi.', false);
+        })
+        .finally(() => {
+            btn.disabled = false;
+            btn.innerText = 'Pakai';
+        });
+    }
+
+    function removeVoucher() {
+        const input = document.getElementById('voucherInput');
+        document.getElementById('appliedVoucherCode').value = '';
+        currentDiscount = 0;
+        input.value = '';
+        input.readOnly = false;
+        document.getElementById('displayVoucherLabel').innerText = '';
+        document.getElementById('btnApplyVoucher').style.display = 'inline-block';
+        document.getElementById('btnRemoveVoucher').style.display = 'none';
+        const msgEl = document.getElementById('voucherMsg');
+        msgEl.className = 'voucher-msg';
+        msgEl.innerText = '';
+        recalculateTotals();
     }
 
     document.addEventListener("DOMContentLoaded", function() {

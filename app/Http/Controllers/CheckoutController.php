@@ -6,11 +6,13 @@ use Illuminate\Http\Request;
 use App\Models\Order;
 use App\Models\OrderDetail;
 use App\Models\MenuItem;
+use App\Models\Promotion;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http; // Wajib untuk nembak API Firebase & Telegram
+use Illuminate\Support\Facades\Schema;
 use Midtrans\Config;
 use Midtrans\Snap;
 use Carbon\Carbon;
@@ -127,6 +129,137 @@ class CheckoutController extends Controller
         return view('checkout.index', compact('cartItems', 'grandTotal', 'totalPackagingFee', 'scannedTable', 'scannedArea', 'compiledNotes'));
     }
 
+    // Helper menghitung subtotal keranjang (+ biaya kemasan jika Take Away)
+    private function calculateCartSubtotal($rawCartItems, $isTakeAway = false)
+    {
+        $calculatedTotal = 0;
+        $allMenuItems = MenuItem::all()->keyBy('id');
+
+        foreach ($rawCartItems as $cItem) {
+            $uPrice = $cItem->menu_price;
+            if ($cItem->addons) {
+                $aIds = json_decode($cItem->addons, true);
+                if (is_array($aIds)) {
+                    foreach ($aIds as $id) {
+                        if (isset($allMenuItems[$id])) {
+                            $uPrice += $allMenuItems[$id]->price;
+                        }
+                    }
+                }
+            }
+
+            if ($isTakeAway) {
+                $isCategoryMatch = false;
+                foreach (['Bakso', 'Bakmie', 'Wonton'] as $cat) {
+                    if (stripos($cItem->category, $cat) !== false) {
+                        $isCategoryMatch = true;
+                        break;
+                    }
+                }
+                if ($isCategoryMatch || stripos($cItem->menu_name, 'Bakpau Telur Asin') !== false) {
+                    $uPrice += 2000;
+                }
+            }
+
+            $calculatedTotal += $uPrice * $cItem->quantity;
+        }
+
+        return ['total' => $calculatedTotal, 'allMenuItems' => $allMenuItems];
+    }
+
+    // Helper validasi & hitung diskon voucher (tanpa wajib login)
+    private function evaluatePromotion($rawCode, $subtotal, $lockForUpdate = false)
+    {
+        $code = strtoupper(trim((string) $rawCode));
+        if ($code === '') {
+            return ['valid' => false, 'message' => 'Kode voucher tidak boleh kosong.'];
+        }
+
+        $query = Promotion::where('code', $code);
+        if ($lockForUpdate) {
+            $query->lockForUpdate();
+        }
+        $promo = $query->first();
+
+        if (!$promo) {
+            return ['valid' => false, 'message' => 'Kode voucher tidak ditemukan.'];
+        }
+
+        if (!$promo->is_active) {
+            return ['valid' => false, 'message' => 'Voucher sedang tidak aktif.'];
+        }
+
+        $today = Carbon::today('Asia/Jakarta');
+        if ($promo->start_date && $today->lt($promo->start_date->copy()->startOfDay())) {
+            return ['valid' => false, 'message' => 'Voucher belum dapat digunakan.'];
+        }
+        if ($promo->end_date && $today->gt($promo->end_date->copy()->endOfDay())) {
+            return ['valid' => false, 'message' => 'Masa berlaku voucher sudah habis.'];
+        }
+
+        if ((int) $promo->quota <= 0) {
+            return ['valid' => false, 'message' => 'Kuota voucher sudah habis.'];
+        }
+
+        $minPurchase = (float) $promo->min_purchase;
+        if ($subtotal < $minPurchase) {
+            return [
+                'valid' => false,
+                'message' => 'Minimal belanja untuk voucher ini adalah Rp ' . number_format($minPurchase, 0, ',', '.') . '.',
+            ];
+        }
+
+        if ($promo->type === 'percentage') {
+            $discount = $subtotal * ((float) $promo->discount_amount / 100);
+            if (!is_null($promo->max_discount) && (float) $promo->max_discount > 0) {
+                $discount = min($discount, (float) $promo->max_discount);
+            }
+        } else {
+            $discount = (float) $promo->discount_amount;
+        }
+
+        // Diskon tidak boleh melebihi subtotal
+        $discount = (float) min(round($discount), $subtotal);
+
+        return [
+            'valid' => true,
+            'promo' => $promo,
+            'code' => $promo->code,
+            'discount' => $discount,
+            'message' => 'Voucher ' . $promo->code . ' berhasil diterapkan!',
+        ];
+    }
+
+    // Endpoint AJAX: Cek & Terapkan Voucher (Bisa Guest / Tanpa Login)
+    public function applyVoucher(Request $request)
+    {
+        $rawCartItems = $this->getCartItems();
+        if ($rawCartItems->isEmpty()) {
+            return response()->json([
+                'valid' => false,
+                'message' => 'Keranjang kosong.',
+            ], 422);
+        }
+
+        $isTakeAway = $request->input('dining_option') === 'take_away';
+        $calc = $this->calculateCartSubtotal($rawCartItems, $isTakeAway);
+        $result = $this->evaluatePromotion($request->input('voucher_code'), $calc['total'], false);
+
+        if (!$result['valid']) {
+            return response()->json([
+                'valid' => false,
+                'message' => $result['message'],
+            ], 422);
+        }
+
+        return response()->json([
+            'valid' => true,
+            'code' => $result['code'],
+            'discount' => $result['discount'],
+            'message' => $result['message'],
+        ]);
+    }
+
     // Memproses Pesanan
     public function store(Request $request)
     {
@@ -155,39 +288,29 @@ class CheckoutController extends Controller
                 return redirect()->route('menu.index')->with('error', 'Gagal: Keranjang kosong.');
             }
 
-            $calculatedTotal = 0;
-            $allMenuItems = MenuItem::all()->keyBy('id'); 
             $isTakeAway = $request->dining_option == 'take_away';
-            
-            foreach ($rawCartItems as $cItem) {
-                $uPrice = $cItem->menu_price;
-                if ($cItem->addons) {
-                    $aIds = json_decode($cItem->addons, true);
-                    if (is_array($aIds)) {
-                        foreach ($aIds as $id) {
-                            if (isset($allMenuItems[$id])) {
-                                $uPrice += $allMenuItems[$id]->price;
-                            }
-                        }
-                    }
-                }
+            $calc = $this->calculateCartSubtotal($rawCartItems, $isTakeAway);
+            $calculatedTotal = $calc['total'];
+            $allMenuItems = $calc['allMenuItems'];
 
-                if ($isTakeAway) {
-                    $isCategoryMatch = false;
-                    foreach (['Bakso', 'Bakmie', 'Wonton'] as $cat) {
-                        if (stripos($cItem->category, $cat) !== false) {
-                            $isCategoryMatch = true; break;
-                        }
-                    }
-                    if ($isCategoryMatch || stripos($cItem->menu_name, 'Bakpau Telur Asin') !== false) {
-                        $uPrice += 2000;
-                    }
+            // Validasi & terapkan voucher di sisi server (tanpa wajib login)
+            $appliedPromo = null;
+            $discountAmount = 0;
+            $voucherCode = trim((string) $request->input('voucher_code', ''));
+
+            if ($voucherCode !== '') {
+                $promoCheck = $this->evaluatePromotion($voucherCode, $calculatedTotal, true);
+                if (!$promoCheck['valid']) {
+                    DB::rollback();
+                    return redirect()->back()->withInput()->with('error', $promoCheck['message']);
                 }
-                $calculatedTotal += $uPrice * $cItem->quantity;
+                $appliedPromo = $promoCheck['promo'];
+                $discountAmount = $promoCheck['discount'];
             }
 
-            $appFee = $calculatedTotal * 0.007; 
-            $finalTotal = ceil($calculatedTotal + $appFee);
+            $discountedTotal = max(0, $calculatedTotal - $discountAmount);
+            $appFee = $discountedTotal * 0.007; 
+            $finalTotal = ceil($discountedTotal + $appFee);
 
             if (Auth::check()) {
                 $user = Auth::user();
@@ -210,7 +333,19 @@ class CheckoutController extends Controller
             $order->status = 'new';
             $order->payment_method = 'midtrans';
             $order->payment_status = 'pending';
-            $order->order_notes = $request->order_notes;
+            $orderNotes = $request->order_notes;
+            if ($appliedPromo) {
+                if (Schema::hasColumn('orders', 'voucher_code')) {
+                    $order->voucher_code = $appliedPromo->code;
+                }
+                if (Schema::hasColumn('orders', 'discount_amount')) {
+                    $order->discount_amount = $discountAmount;
+                }
+                $voucherNote = '[Voucher: ' . $appliedPromo->code . ' (-Rp ' . number_format($discountAmount, 0, ',', '.') . ')]';
+                $orderNotes = empty($orderNotes) ? $voucherNote : $orderNotes . ' | ' . $voucherNote;
+                $appliedPromo->decrement('quota');
+            }
+            $order->order_notes = $orderNotes;
             $order->save();
 
             // --- NOTIFIKASI DIHAPUS DARI SINI ---

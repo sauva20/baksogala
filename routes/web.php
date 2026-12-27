@@ -112,6 +112,7 @@ Route::post('/cart/save-info', [CartController::class, 'saveInfo'])->name('cart.
 
 // Checkout & Transaksi
 Route::get('/checkout', [CheckoutController::class, 'index'])->name('checkout.index');
+Route::post('/checkout/apply-voucher', [CheckoutController::class, 'applyVoucher'])->name('checkout.applyVoucher');
 Route::post('/checkout', [CheckoutController::class, 'store'])->name('checkout.store');
 Route::get('/pesanan/{id}', [OrderController::class, 'show'])->name('orders.show');
 Route::get('/pesanan/{id}/detail', [OrderController::class, 'detail'])->name('orders.detail');
